@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+import pandas as pd
+import numpy as np
+
+# ------------- PATHS -------------
+BASE_PATH = "/config/workspace/gp2_tier2_eu_release12"
+TABULAR_PATH = f"{BASE_PATH}/clinical_data/master_key_release12_final_vwb.csv"
+WGS_PATH = f"{BASE_PATH}/wgs/dragen_joint_calling"
+# ---------------------------------
+
+df = pd.read_csv(TABULAR_PATH, low_memory=False)
+
+# 1. Define Phenotype Status (Excluding Genetically Enriched)
+is_case = (
+    df["GP2_phenotype"].isin(["PD", "Affected_PD"]) &
+    ~df["study_type"].eq("Genetically Enriched")
+)
+is_ctrl = (
+    df["GP2_phenotype"].isin(["Control", "Population Control", "Unaffected"]) &
+    ~df["study_type"].eq("Genetically Enriched")
+)
+
+df["Status"] = np.nan
+df.loc[is_case, "Status"] = 2
+df.loc[is_ctrl, "Status"] = 1
+
+# 2. Base Filters (WGS, Status, AMP-PD)
+WGS_df = df[
+    (df["wgs"] == 1) & 
+    (df["Status"].notna()) & 
+    (df["amppd"] != 1)
+].copy()
+
+# 3. Age Logic (Separated)
+WGS_df["Age"] = WGS_df["age_at_sample_collection"]
+WGS_df["AAO"] = WGS_df["age_of_onset"]
+# Drop only if the primary sample collection age is missing
+WGS_df = WGS_df.dropna(subset=['Age'])
+
+# 4. Sex Logic
+sex_mapping = {"Female": 2, "Male": 1}
+WGS_df["Sex"] = WGS_df["biological_sex_for_qc"].map(sex_mapping)
+WGS_df = WGS_df.dropna(subset=["Sex"])
+WGS_df["Sex"] = WGS_df["Sex"].astype(int)
+WGS_df["Status"] = WGS_df["Status"].astype(int)
+
+# 5. Format base columns
+WGS_df["FID"] = WGS_df["GP2ID"]
+WGS_df["IID"] = WGS_df["GP2ID"]
+base_cols = ["FID", "IID", "wgs_label", "Sex", "Age", "AAO", "Status"]
+WGS_df = WGS_df[base_cols].rename(columns={"wgs_label": "Ancestry"})
+
+# 6. Ancestry specific processing
+ancestries = ["AFR", "AJ", "AMR", "CAS", "EAS", "EUR", "MDE", "SAS", "CAH"]
+
+for ancestry in ancestries:
+    print("============================================")
+    print(f"PROCESSING: {ancestry}")
+
+    # Subset ancestry
+    ancestry_df = WGS_df[WGS_df["Ancestry"] == ancestry].copy()
+    if ancestry_df.empty:
+        print(f"No samples for {ancestry}, skipping.")
+        continue
+        
+    ancestry_df.drop(columns=["Ancestry"], inplace=True)
+    print(f"Total WGS samples in {ancestry}: {len(ancestry_df):,}")
+
+    # Merge PCs
+    pcs_path = f"{WGS_PATH}/pcs/{ancestry}/{ancestry}_release12.eigenvec"
+    try:
+        pcs_df = pd.read_csv(pcs_path, sep="\t", usecols=range(1, 12))
+        pcs_df.columns = ['IID'] + [f'pc{i}' for i in range(1, 11)]
+        cov_df = pd.merge(ancestry_df, pcs_df, on="IID", how="inner")
+    except FileNotFoundError:
+        print(f"PC file not found for {ancestry}, skipping.")
+        continue
+
+    # Apply Greedy Relatedness Filter
+    rel_path = f"{WGS_PATH}/related_samples/{ancestry}/{ancestry}_release12.related"
+    try:
+        related_df = pd.read_csv(rel_path, sep=",", comment='#', header=None)
+        samples_to_remove = set()
+        pairs = related_df.iloc[:, [1, 3]].values.astype(str)
+        related_pairs = [set(pair) for pair in pairs if pair[0] != pair[1]]
+        
+        while related_pairs:
+            counts = {}
+            for pair in related_pairs:
+                for sample in pair:
+                    counts[sample] = counts.get(sample, 0) + 1
+            
+            worst_offender = max(counts, key=counts.get)
+            samples_to_remove.add(worst_offender)
+            related_pairs = [p for p in related_pairs if worst_offender not in p]
+            
+        cov_df = cov_df[~cov_df["IID"].isin(samples_to_remove)]
+        print(f"Greedy relatedness: {len(samples_to_remove)} individuals removed.")
+    except FileNotFoundError:
+        print(f"Relatedness file not found for {ancestry}, proceeding without relatedness filtering.")
+
+    # Reorder columns to include both Age and AAO
+    final_cols = ['FID', 'IID', 'Sex', 'Age', 'AAO', 'Status'] + [f'pc{i}' for i in range(1, 11)]
+    cov_df = cov_df[final_cols]
+    
+    # Save to file (na_rep ensures missing AAO is written explicitly as NA)
+    out_path = f"/config/covar/covar_{ancestry}.txt"
+    cov_df.to_csv(out_path, sep="\t", index=False, na_rep="NA")
+    print(f"Saved: {out_path} with shape {cov_df.shape}")
